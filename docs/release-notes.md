@@ -1,11 +1,9 @@
-# KohdaLab TRKR 1.0.7
+# KohdaLab TRKR 1.0.8
 
 ## Changes / 変更点
 
-- Keep Stop and Take control visible together in narrow external-control banners. / 外部制御中のバナーが狭いときも、StopとTake controlを表示して操作できます。
-- Update the desktop GUI libraries together. Preserve clipboard support, notification icons and plot cursor coordinates. / GUIライブラリを一括更新し、クリップボード、通知アイコン、プロット上のカーソル座標表示を維持しました。
-- Separate measurement forms, output settings, Alignment position display and recorded-data replay into dedicated modules. / 測定フォーム、出力設定、Alignmentの位置表示、記録再生を専用モジュールに分割しました。
-- The minimum supported Rust version for source builds is now 1.95. / ソースからのビルドにはRust 1.95以上が必要です。
+- Replace the fixed TC × 4 button with Settle. It fills the editable post-move wait from the selected lock-in’s reported output filter slope and time constant. / 固定の TC × 4 を Settle に変更しました。選択したロックインから取得した出力フィルタの勾配と時定数を使い、移動後の Wait 欄に待ち時間を入力します。
+- For the SR7265, the recommendation allows a full FIR averaging window across all stages. Other models use a 1% residual estimate for cascaded low-pass stages. / SR7265 は FIR フィルタ全段の平均化窓を考慮します。他の機種では低域フィルタを直列モデルとし、ステップ応答の残差が1%になる時間を目安にします。
 
 ## Validation / 検証
 

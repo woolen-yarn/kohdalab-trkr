@@ -166,6 +166,51 @@ pub fn status_recorded(model: Model, io: &mut impl Io) -> RecordedOperation<Valu
     })
 }
 
+/// Estimate post-move waiting time from the instrument's output-filter readback.
+pub fn settle_time(model: Model, settings: &Value) -> Option<f64> {
+    let tc = settings.get("Time Constant")?.as_f64()?;
+    let slope = settings.get("Slope")?.as_f64()?;
+    if !tc.is_finite() || tc <= 0. {
+        return None;
+    }
+    let stages = model
+        .descriptor()
+        .slope
+        .iter()
+        .position(|&option| f64::from(option) == slope)?
+        + 1;
+    let wait = if model == Model::Sr7265 {
+        // 7265 manual §3.3.13: FIR sections average over twice the time
+        // constant. Allow one full combined window for a new input. Below
+        // 10 Hz allow for synchronous operation at a minimum of one cycle.
+        let digital_tc = tc.max(0.005);
+        let effective_tc = match settings.get("Ref. Freq").and_then(Value::as_f64) {
+            Some(frequency) if frequency > 0. && frequency < 10. => digital_tc.max(1. / frequency),
+            _ => digital_tc,
+        };
+        2. * stages as f64 * effective_tc
+    } else {
+        // For cascaded equal RC stages, solve exp(-x) Σ(x^k/k!) = 0.01
+        // for x = t / TC, summing from k = 0 to stages - 1.
+        let (mut lo, mut hi) = (0., 16.);
+        for _ in 0..48 {
+            let mid = (lo + hi) / 2.;
+            let (mut term, mut sum) = (1., 1.);
+            for k in 1..stages {
+                term *= mid / k as f64;
+                sum += term;
+            }
+            if f64::exp(-mid) * sum > 0.01 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hi * tc
+    };
+    wait.is_finite().then_some(wait)
+}
+
 /// Unit qualification observes the device, never a profile assumption.
 pub fn measured_unit(model: Model, status: Option<&Value>) -> &'static str {
     let Some(status) = status else {
@@ -1361,6 +1406,30 @@ fn is_transport_error(error: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settle_time_uses_filter_response_for_the_instrument() {
+        for (slope, rc, fir) in [
+            (6, 4.605, 2.),
+            (12, 6.638, 4.),
+            (18, 8.406, 6.),
+            (24, 10.045, 8.),
+        ] {
+            let settings = json!({"Time Constant": 0.5, "Slope": slope, "Ref. Freq": 100.});
+            assert!((settle_time(Model::Sr830, &settings).unwrap() - rc * 0.5).abs() < 0.001);
+            assert_eq!(settle_time(Model::Sr7265, &settings), Some(fir * 0.5));
+        }
+        let low_freq = json!({"Time Constant": 0.1, "Slope": 12., "Ref. Freq": 2.});
+        assert_eq!(settle_time(Model::Sr7265, &low_freq), Some(2.));
+        let invalid = json!({"Time Constant": 1., "Slope": 18.});
+        assert_eq!(settle_time(Model::Sr5210, &invalid), None);
+        for settings in [
+            json!({"Time Constant": 1.}),
+            json!({"Time Constant": 0., "Slope": 6.}),
+        ] {
+            assert_eq!(settle_time(Model::Sr830, &settings), None);
+        }
+    }
     use std::collections::VecDeque;
 
     pub(super) struct Fake {

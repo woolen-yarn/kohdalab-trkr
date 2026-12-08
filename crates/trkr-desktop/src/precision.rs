@@ -92,10 +92,11 @@ impl<'a> Form<'a> {
                         .corner_radius(6)
                         .truncate(),
                 );
-                if name == "start_button" {
-                    response.on_hover_text("Start · Ctrl+Enter")
-                } else {
-                    response
+                match text {
+                    "Start" if name == "start_button" => response.on_hover_text("Start · Ctrl+Enter"),
+                    "Settle" if enabled => response.on_hover_text("Fill Wait using the lock-in time constant and filter slope."),
+                    "Settle" => response.on_disabled_hover_text("Requires readable filter settings for this scan and a wait within the supported range."),
+                    _ => response,
                 }
             })
             .inner

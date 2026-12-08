@@ -250,9 +250,16 @@ fn delay_step_hint_uses_actual_microstep_and_rejects_stale_identity() {
 }
 
 #[test]
-fn scan_hints_and_tc_only_use_the_workflow_bound_devices() {
+fn scan_hints_and_settle_wait_only_use_the_workflow_bound_devices() {
     let mut app = App::with_context(&egui::Context::default(), false);
     app.sync_all_plans().unwrap();
+    app.model = Model::Sr830;
+    assert_eq!(app.workflow_settle_time(Workflow::Trkr), None);
+    app.snapshot.lockin = json!({"Time Constant": 0.25, "Slope": 24.0});
+    assert_eq!(app.workflow_settle_time(Workflow::Trkr), Some(2.52));
+    app.snapshot.lockin["Time Constant"] = json!(3600.);
+    assert_eq!(app.workflow_settle_time(Workflow::Trkr), None);
+    app.snapshot.lockin["Time Constant"] = json!(0.25);
     let baseline = app.scan_hints(
         Axis::T,
         app.plan(),
@@ -297,7 +304,7 @@ fn scan_hints_and_tc_only_use_the_workflow_bound_devices() {
         baseline
     );
     app.snapshot.lockin["Time Constant"] = json!(0.25);
-    assert_eq!(app.workflow_time_constant(Workflow::Trkr), None);
+    assert_eq!(app.workflow_settle_time(Workflow::Trkr), None);
 }
 #[test]
 fn srkr_2d_exposes_one_shared_theta_on_u_for_both_axis_orders() {

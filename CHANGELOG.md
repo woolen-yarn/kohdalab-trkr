@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.8
+
+- Replace the fixed TC × 4 button with Settle. It fills the editable post-move wait from the selected lock-in’s reported output filter slope and time constant. / 固定の TC × 4 を Settle に変更しました。選択したロックインから取得した出力フィルタの勾配と時定数を使い、移動後の Wait 欄に待ち時間を入力します。
+
 ## 1.0.7
 
 - Keep Stop and Take control visible together in narrow external-control banners. / 外部制御中のバナーが狭いときも、StopとTake controlを表示して操作できます。

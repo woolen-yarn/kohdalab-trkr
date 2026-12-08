@@ -452,6 +452,8 @@ pub struct Target {
     pub line: usize,
 }
 
+pub const MAX_INTERVAL_S: f64 = 3600.;
+
 impl Plan {
     pub fn targets(&self) -> Result<Vec<Target>, String> {
         if self.coordinate != Coordinate::Measurement
@@ -460,7 +462,7 @@ impl Plan {
             return Err("2D and rotated scans require measurement coordinates".into());
         }
         if !self.interval_s.is_finite()
-            || !(0.0..=3600.0).contains(&self.interval_s)
+            || !(0.0..=MAX_INTERVAL_S).contains(&self.interval_s)
             || !self.theta_deg.is_finite()
             || !self.zero.into_iter().all(f64::is_finite)
         {
