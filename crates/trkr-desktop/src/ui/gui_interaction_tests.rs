@@ -56,6 +56,25 @@ mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
     #[test]
+    fn settle_button_applies_readback_on_both_scan_forms() {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1566., 900.))
+            .build_eframe(|cc| App::new_gui_interaction(cc).unwrap());
+        h.state_mut().model = Model::Sr7265;
+        h.state_mut().snapshot.lockin =
+            json!({"Time Constant": 0.5, "Slope": 18.0, "Ref. Freq": 100.});
+        for workflow in [Workflow::Trkr, Workflow::Srkr2d] {
+            h.get_by_label(workflow.name()).click();
+            h.run_steps(3);
+            assert_eq!(h.state().workflow, workflow);
+            assert_eq!(h.state().plan().interval_s, 0.05);
+            h.get_by_label("Settle").click();
+            h.run_steps(3);
+            assert_eq!(h.state().plan().interval_s, 3.);
+        }
+    }
+
+    #[test]
     fn sandbox_preserves_actual_app_and_rejects_hardware_commands() {
         let mut h = Harness::builder()
             .with_size(egui::vec2(1566., 900.))

@@ -15,7 +15,7 @@ struct ScanColumn<'a> {
     fast: bool,
     x: f32,
     width: f32,
-    tc: Option<f64>,
+    settle_wait: Option<f64>,
     replay_wait: bool,
     hints: &'a [String; 3],
 }
@@ -139,7 +139,7 @@ impl App {
         let side = 250_f32.min((page.width() - 8. - 216.).max(180.));
         let settings = page.width() - 24. - side;
         let side_x = settings + 12.;
-        let tc = self.workflow_time_constant(plan.workflow);
+        let settle_wait = self.workflow_settle_time(plan.workflow);
 
         let hint_config = self.workflow_hardware(plan.workflow);
         let hints_fast = self.scan_hints(plan.fast, &plan, hint_config.as_ref());
@@ -246,9 +246,9 @@ impl App {
                 if form.button(
                     &format!("{prefix}_tc_button"),
                     rect(field + 78., 137., 76., 26.),
-                    "TC × 4",
-                    tc.is_some(),
-                ) && let Some(wait) = tc
+                    "Settle",
+                    settle_wait.is_some(),
+                ) && let Some(wait) = settle_wait
                 {
                     plan.interval_s = wait;
                 }
@@ -268,7 +268,7 @@ impl App {
                             fast,
                             x: origin,
                             width,
-                            tc,
+                            settle_wait,
                             replay_wait: self.demo_viewer && !running,
                             hints: if fast { &hints_fast } else { &hints_slow },
                         },
@@ -436,7 +436,7 @@ impl App {
             fast,
             x,
             width,
-            tc,
+            settle_wait,
             replay_wait,
             hints,
         } = column;
@@ -564,26 +564,24 @@ impl App {
             if form.button(
                 &format!("{prefix}_tc_button"),
                 rect(field + 78., 137., 76., 26.),
-                "TC × 4",
-                tc.is_some(),
-            ) && let Some(wait) = tc
+                "Settle",
+                settle_wait.is_some(),
+            ) && let Some(wait) = settle_wait
             {
                 p.interval_s = wait;
             }
         }
     }
-    pub(super) fn workflow_time_constant(&self, workflow: Workflow) -> Option<f64> {
+    pub(super) fn workflow_settle_time(&self, workflow: Workflow) -> Option<f64> {
         let ids = self.settings.workflow_device_ids(workflow).ok()?;
-        (ids.lockin == self.inventory.selected.lockin)
-            .then(|| {
-                self.snapshot
-                    .lockin
-                    .get("Time Constant")
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite() && *v >= 0.)
-                    .map(|v| v * 4.)
-            })
-            .flatten()
+        if ids.lockin != self.inventory.selected.lockin {
+            return None;
+        }
+        let wait = crate::lockin::settle_time(self.model, &self.snapshot.lockin)?;
+        // The wait field displays hundredths of a second. Round up so the
+        // displayed wait never understates the recommendation.
+        let wait = (wait * 100.).ceil() / 100.;
+        (wait <= trkr_core::MAX_INTERVAL_S).then_some(wait)
     }
 
     pub(super) fn workflow_hardware(&self, workflow: Workflow) -> Option<engine::HardwareConfig> {
