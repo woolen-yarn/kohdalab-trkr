@@ -1,14 +1,34 @@
-//! Durable admission fence for authenticated operations. Never store credentials,
+//! Durable admission fence for authenticated operations. Never persist credentials,
 //! payloads or native replies. A partial record remains a consumed request ID.
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
+
+// The in-memory cache is shared only by connections to this GUI instance.
+// Exact matches include the client, lease and payload. Never enqueue a retry.
+type Recent = Arc<Mutex<VecDeque<(Value, Value)>>>;
+pub(super) struct Ticket {
+    file: File,
+    request: Value,
+    recent: Recent,
+}
+fn identity(body: &Value) -> Value {
+    let mut request = body.clone();
+    if let Some(obj) = request.as_object_mut() {
+        obj.remove("token");
+        obj.remove("dispatch_before_ms");
+    }
+    request
+}
 
 #[derive(Clone)]
 pub(super) struct Ledger {
+    recent: Recent,
     root: PathBuf,
     instance: String,
 }
@@ -45,11 +65,12 @@ impl Ledger {
         Self {
             root: base.join("control-history").join(app),
             instance: instance.into(),
+            recent: Recent::default(),
         }
     }
 
     /// Run on the peer thread, after authentication and before queue admission.
-    pub(super) fn admit(&self, body: &Value) -> Result<Option<File>, Value> {
+    pub(super) fn admit(&self, body: &Value) -> Result<Option<Ticket>, Value> {
         let method = body
             .get("method")
             .or_else(|| body.get("action"))
@@ -130,11 +151,22 @@ impl Ledger {
         File::open(root)
             .and_then(|d| d.sync_all())
             .map_err(failed)?;
-        Ok(Some(file))
+        Ok(Some(Ticket {
+            file,
+            request: identity(body),
+            recent: self.recent.clone(),
+        }))
     }
 
-    pub(super) fn finish(ticket: Option<File>, response: &Value) {
-        let Some(mut file) = ticket else { return };
+    pub(super) fn finish(ticket: Option<Ticket>, response: &Value) {
+        let Some(Ticket {
+            mut file,
+            request,
+            recent,
+        }) = ticket
+        else {
+            return;
+        };
         let result = &response["result"];
         let job = result
             .get("job_id")
@@ -146,6 +178,19 @@ impl Ledger {
         } else {
             "unconfirmed"
         };
+        if response["ok"] == true
+            && request["method"] != "control.acquire"
+            && request["method"] != "acquire"
+            && request["action"] != "acquire"
+            && request["action"] != "control.acquire"
+            && request.to_string().len() + response.to_string().len() <= 65536
+            && let Ok(mut cache) = recent.lock()
+        {
+            if cache.len() >= 128 {
+                cache.pop_front();
+            }
+            cache.push_back((request, response.clone()));
+        }
         // The durable admission record remains effective even if this write fails.
         if writeln!(file, "{}", json!({"state":state,"job_id":job}))
             .and_then(|_| file.sync_all())
@@ -157,7 +202,14 @@ impl Ledger {
 
     pub(super) fn lookup(&self, body: &Value) -> Option<Value> {
         if body["method"] != "control.operation" && body["action"] != "control.operation" {
-            return None;
+            body.get("request_id")?.as_str()?;
+            let request = identity(body);
+            let cache = self.recent.lock().ok()?;
+            let (_, reply) = cache
+                .iter()
+                .rev()
+                .find(|(previous, _)| previous == &request)?;
+            return Some(reply.clone());
         }
         if body.get("control_protocol").is_some_and(|v| v != 1)
             || body.get("method").is_some_and(|v| v != "control.operation")
@@ -204,6 +256,28 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identical_requests_return_only_a_cached_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path(), "test", "first");
+        let body = json!({"method":"control.start","request_id":"same","client_id":"a","lease":"l","value":1});
+        let ticket = ledger.admit(&body).unwrap();
+        assert!(ledger.lookup(&body).is_none());
+        Ledger::finish(ticket, &json!({"ok":true,"result":{"job_id":"job"}}));
+        assert_eq!(
+            ledger.clone().lookup(&body).unwrap()["result"]["job_id"],
+            "job"
+        );
+        for field in ["client_id", "lease", "value", "method"] {
+            let mut other = body.clone();
+            other[field] = json!("changed");
+            assert!(ledger.lookup(&other).is_none());
+            assert!(ledger.admit(&other).is_err());
+        }
+        let restarted = Ledger::new(dir.path(), "test", "second");
+        assert!(restarted.lookup(&body).is_none());
+        assert!(restarted.admit(&body).is_err());
+    }
     #[test]
     fn simultaneous_admission_is_exclusive_and_history_failure_blocks_only_operations() {
         let dir = tempfile::tempdir().unwrap();
