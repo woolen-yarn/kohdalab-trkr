@@ -34,7 +34,12 @@ class ControlSocket(unittest.TestCase):
                 except TimeoutError:
                     continue
                 with peer:
-                    body = json.loads(peer.makefile("rb").readline())
+                    # An expired connection may close before any request is sent.
+                    with peer.makefile("rb") as stream:
+                        raw = stream.readline()
+                    if not raw:
+                        continue
+                    body = json.loads(raw)
                     method = body["method"]
                     if method == "control.describe":
                         result = {"control_protocol": 1, "application": "kohdalab-trkr", "methods": ["control.describe", "control.status", "control.acquire", "control.start", "control.result", "control.release"]}

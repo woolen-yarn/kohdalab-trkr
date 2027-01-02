@@ -73,7 +73,12 @@ class FakeGui:
             except (TimeoutError, socket.timeout):
                 continue
             with peer:
-                body = json.loads(peer.makefile("rb").readline())
+                # An expired connection may close before any request is sent.
+                with peer.makefile("rb") as stream:
+                    raw = stream.readline()
+                if not raw:
+                    continue
+                body = json.loads(raw)
                 self.requests.append(body)
                 lost = body["method"] == "control.start" and self.lose_start
                 if lost == "request":
@@ -88,10 +93,14 @@ class FakeGui:
                         "message": str(failure), "retryable": False}
                 if lost == "reply":
                     continue  # applied, but the acknowledgement is lost
-                peer.sendall((json.dumps({
-                    "control_protocol": 1, "ok": error is None,
-                    "request_id": body.get("request_id"), "result": result,
-                    "error": error}) + "\n").encode())
+                try:
+                    peer.sendall((json.dumps({
+                        "control_protocol": 1, "ok": error is None,
+                        "request_id": body.get("request_id"), "result": result,
+                        "error": error}) + "\n").encode())
+                except ConnectionError:
+                    # A timed-out caller can still issue Stop on the next socket.
+                    continue
 
     def receipt(self, job_id):
         job = self.jobs[job_id]
@@ -246,6 +255,21 @@ def test_gui_notebook_runs_one_demo_job_by_receipt_and_releases(notebook_env, mo
     assert namespace["finished"]["status"] == "completed"
     assert namespace["finished"]["native"]["rows"] == 5
     assert namespace["released"]["cleanup"] == "verified"
+    assert gui.lease is None
+
+
+def test_empty_connection_does_not_prevent_stop_or_release(notebook_env, monkeypatch):
+    gui, tmp_path = notebook_env
+    monkeypatch.setenv("TRKR_CONTROL_ENDPOINT", str(gui.descriptor(tmp_path)))
+    gui.finishes = False
+    with socket.create_connection(gui.listener.getsockname(), timeout=1):
+        pass
+    with pytest.raises(Exception) as caught:
+        execute({"JOB_TIMEOUT_S": 0.2, "POLL_INTERVAL_S": 0.01})
+    assert getattr(caught.value, "code", None) == "timeout"
+    [start] = start_requests(gui)
+    assert gui.jobs[start["request_id"]]["status"] == "stopped"
+    assert gui.methods().index("stop") < gui.methods().index("release")
     assert gui.lease is None
 
 
