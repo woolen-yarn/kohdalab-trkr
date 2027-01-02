@@ -53,6 +53,21 @@ class RecoveryTests(unittest.TestCase):
             self.assertLessEqual(second[3], first[3])
             self.assertLessEqual(first[3], 0.5)
 
+    def test_wait_does_not_start_a_partial_final_poll(self):
+        with (
+            patch.object(
+                self.client, "result", return_value={"terminal": False}
+            ) as poll,
+            patch.object(sdk.time, "monotonic", side_effect=[0.0, 0.189]),
+            patch.object(sdk.time, "sleep") as sleep,
+        ):
+            with self.assertRaises(sdk.ControlError) as caught:
+                self.client.wait("a", timeout=0.2, poll_interval=0.01)
+            self.assertEqual(caught.exception.code, "timeout")
+            self.assertEqual(caught.exception.job_id, "a")
+            poll.assert_called_once_with("a")
+            self.assertAlmostEqual(sleep.call_args.args[0], 0.011)
+
     def test_failed_wait_retains_job(self):
         with patch.object(
             sdk, "_exchange", side_effect=sdk.ControlError("EOF", code="transport")

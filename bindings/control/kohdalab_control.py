@@ -688,7 +688,13 @@ class ControlClient:
                         job_id=str(job_id),
                     )
                 return receipt
-            if time.monotonic() >= deadline:
+            # Do not open a socket for a final poll with only a fraction of
+            # a scheduling tick left. A connection closed before send can
+            # prevent the peer from servicing the subsequent stop and release.
+            remaining = deadline - time.monotonic()
+            if remaining <= poll_interval + min(0.01, poll_interval):
+                if remaining > 0:
+                    time.sleep(remaining)
                 raise ControlError(
                     "Job wait timed out; job may still run. Use explicit stop/status.",
                     code="timeout",
