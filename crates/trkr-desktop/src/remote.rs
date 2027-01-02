@@ -39,6 +39,7 @@ impl Server {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let token = uuid::Uuid::new_v4().to_string();
         let instance = uuid::Uuid::new_v4().to_string();
+        let ledger = Ledger::new(&directory, "trkr", &instance);
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
         let descriptor = directory.join(format!("trkr-gui-{}-{instance}.json", std::process::id()));
         // NamedTempFile is private (0600 on Unix); publish only a complete file.
@@ -59,12 +60,13 @@ impl Server {
                     Ok((stream, peer)) if peer.ip().is_loopback() => {
                         // Bound socket work, while all GUI/device actions remain serialized.
                         if let Some(permit) = ConnectionPermit::acquire(&active) {
+                            let ledger = ledger.clone();
                             let token = token.clone();
                             let send = send.clone();
                             let _ = thread::Builder::new().name("trkr-api-peer".into()).spawn(
                                 move || {
                                     let _permit = permit;
-                                    let _ = serve(stream, &token, &send);
+                                    let _ = serve(&ledger, stream, &token, &send);
                                 },
                             );
                         } // At capacity, close this socket immediately; never queue peers.
@@ -116,7 +118,12 @@ impl Drop for ConnectionPermit {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
+#[path = "control_history.rs"]
+mod history;
+use history::Ledger;
+
 fn serve(
+    ledger: &Ledger,
     mut stream: TcpStream,
     token: &str,
     send: &mpsc::SyncSender<Request>,
@@ -154,7 +161,11 @@ fn serve(
                     Ok(body) => body,
                     Err(error) => return Ok(error),
                 };
-                let (reply, receive) = mpsc::sync_channel(1);
+                if let Some(native)=ledger.lookup(&original) {return Ok(kohdalab_control_protocol::response(&original,native))}
+        let ticket=match ledger.admit(&original) {
+            Ok(ticket)=>ticket,Err(native)=>return Ok(kohdalab_control_protocol::response(&original,native)),
+        };
+        let (reply, receive) = mpsc::sync_channel(1);
                 send.try_send(Request {
                     body,
                     deadline: Instant::now() + TIMEOUT,
@@ -164,6 +175,7 @@ fn serve(
                 let native = receive.recv_timeout(TIMEOUT).map_err(|_| {
                     "GUI request timed out; check status before retrying".to_owned()
                 })?;
+                Ledger::finish(ticket,&native);
                 Ok(kohdalab_control_protocol::response(&original, native))
             })
     };

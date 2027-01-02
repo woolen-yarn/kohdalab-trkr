@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.9
+
+- Reject conflicting reuse of job IDs across clients, commands and target positions. / 依頼元・操作・目標位置が異なるジョブ ID の使い回しを拒否します。
+- The GUI records operation IDs before dispatch and rejects duplicates across restarts when the history directory is retained. Use client.operation(request_id) from the same client and GUI session to look up a job. An acknowledgment does not establish completion. / GUI は操作前に要求 ID を保存します。履歴を保持すれば再起動後も重複実行を防げます。同じクライアントと GUI セッションでジョブを照会できます。受付だけでは完了を確認できません。
+- Keep the history directory private. Records persist until removed. Do not reissue an uncertain operation. / 履歴は削除するまで残るため、保存先のアクセスを制限してください。結果が不明な操作は再送しないでください。
+
 ## 1.0.8
 
 - Replace the fixed TC × 4 button with Settle. It fills the editable post-move wait from the selected lock-in’s reported output filter slope and time constant. / 固定の TC × 4 を Settle に変更しました。選択したロックインから取得した出力フィルタの勾配と時定数を使い、移動後の Wait 欄に待ち時間を入力します。

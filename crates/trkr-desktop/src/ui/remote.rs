@@ -59,6 +59,7 @@ pub(super) struct Bridge {
     runs: VecDeque<Value>,
     active: Option<String>,
     used_ids: std::collections::HashSet<String>,
+    requests: std::collections::HashMap<String, Value>,
     owner: Option<Owner>,
     revoked: std::collections::HashSet<String>,
     alignment_keepalive: Option<(String, Instant)>,
@@ -70,6 +71,7 @@ impl Bridge {
             runs: VecDeque::new(),
             active: None,
             used_ids: Default::default(),
+            requests: Default::default(),
             owner: None,
             revoked: Default::default(),
             alignment_keepalive: None,
@@ -266,6 +268,15 @@ impl Bridge {
         Ok(
             json!({"profile":app.settings.raw,"workflow":app.workflow.key(),"source":if app.source_demo {"demo"} else {"hardware"},"config_path":app.config_path}),
         )
+    }
+    fn request_content(body: &Value) -> Value {
+        let mut content = body.clone();
+        if let Some(fields) = content.as_object_mut() {
+            for key in ["token", "lease", "request_id"] {
+                fields.remove(key);
+            }
+        }
+        content
     }
     fn handle(&mut self, app: &mut App, body: &Value) -> Result<Value, ApiError> {
         self.poll_policy(app);
@@ -495,6 +506,12 @@ impl Bridge {
                 .ok_or("Operation requires request_id")?;
             uuid::Uuid::parse_str(id).map_err(|_| "request_id must be a UUID")?;
             if let Ok(existing) = self.run(id) {
+                if self.requests.get(id) != Some(&Self::request_content(body)) {
+                    return Err(ApiError::new(
+                        "request_id_conflict",
+                        "Request ID belongs to another operation",
+                    ));
+                }
                 return if common {
                     Ok(Self::common_existing_receipt(action, existing))
                 } else {
@@ -885,9 +902,14 @@ impl Bridge {
             }
         }
         let receipt = json!({"id":id,"status":"running","rows":0,"output":output,"error":null,"error_code":null,"stop_requested":false,"stop_reason":null,"kind":action});
-        if self.runs.len() == 32 {
-            self.runs.pop_front();
+        if self.runs.len() == 32
+            && let Some(old) = self.runs.pop_front()
+            && let Some(old_id) = old["id"].as_str()
+        {
+            self.requests.remove(old_id);
         }
+        self.requests
+            .insert(id.clone(), Self::request_content(body));
         self.runs.push_back(receipt.clone());
         self.used_ids.insert(id.clone());
         self.active = Some(id);
@@ -1672,6 +1694,10 @@ mod tests {
             "lease":acquired["lease"],"workflow":"signal_monitor",
             "request_id":request_id,"output":output.path().join("demo.csv")});
         let start = bridge.handle(&mut app, &request).unwrap();
+        let mut changed = request.clone();
+        changed["output"] = json!("different.csv");
+        let conflict = bridge.handle(&mut app, &changed).unwrap_err();
+        assert_eq!(conflict.code, "request_id_conflict");
         let duplicate = bridge.handle(&mut app, &request).unwrap();
         assert_eq!(duplicate["job_id"], start["job_id"]);
         assert_eq!(duplicate["terminal"], false);
@@ -1870,14 +1896,19 @@ mod tests {
 
         // Duplicate IDs are resolved before command parsing/enqueueing, so a
         // repeated Jog cannot extend the physical hold lease.
-        let duplicate = bridge
-            .handle(
-                &mut app,
-                &json!({"action":"alignment","_control_method":"alignment","client_id":A,
-                    "lease":lease,"request_id":id,"kind":"scanner","device_id":"scanner-1",
-                    "motion":{"action":"jog","axis":1,"amount":1.0,"unit":"physical"}}),
-            )
-            .unwrap();
+        let jog = json!({"action":"alignment","_control_method":"alignment","client_id":A,
+            "lease":lease,"request_id":id,"kind":"scanner","device_id":"scanner-1",
+            "motion":{"action":"jog","axis":1,"amount":1.0,"unit":"physical"}});
+        bridge
+            .requests
+            .insert(id.clone(), Bridge::request_content(&jog));
+        let mut changed = jog.clone();
+        changed["motion"]["amount"] = json!(-1.0);
+        assert_eq!(
+            bridge.handle(&mut app, &changed).unwrap_err().code,
+            "request_id_conflict"
+        );
+        let duplicate = bridge.handle(&mut app, &jog).unwrap();
         assert_eq!(duplicate["job_id"], id);
         assert_eq!(bridge.alignment_keepalive.as_ref().unwrap().1, until);
         assert!(!app.controller.has_pending());
