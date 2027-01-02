@@ -1,4 +1,4 @@
-"""KohdaLab Control Protocol 1. No instrument handles, automatic retries, or dependencies."""
+"""KohdaLab Control Protocol 1. No automatic replay of instrument commands."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ MAX_RESPONSE = 64 * 1024 * 1024
 READ_ONLY = frozenset(
     (
         "describe",
+        "operation",
         "status",
         "config",
         "result",
@@ -43,12 +44,14 @@ class ControlError(RuntimeError):
         application_code=None,
         request_id=None,
         outcome_unknown=False,
+        job_id=None,
     ):
         super().__init__(message)
         self.code = code
         self.application_code = application_code or code
         self.request_id = request_id
         self.outcome_unknown = outcome_unknown
+        self.job_id = job_id
 
 
 @dataclass(frozen=True)
@@ -177,7 +180,10 @@ def _exchange(endpoint, method, payload, timeout):
         with socket.create_connection(
             (endpoint.host, endpoint.port), timeout=timeout
         ) as peer:
-            peer.settimeout(max(0.001, deadline - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Control connection timed out")
+            peer.settimeout(remaining)
             peer.sendall(encoded)
             chunks = bytearray()
             newline = -1
@@ -196,6 +202,7 @@ def _exchange(endpoint, method, payload, timeout):
                         "Response exceeds the common protocol limit",
                         code="validation",
                         request_id=request_id,
+                        outcome_unknown=method not in READ_ONLY,
                     )
         response = json.loads(chunks.split(b"\n", 1)[0])
     except (OSError, TimeoutError, ValueError) as error:
@@ -226,15 +233,47 @@ def _exchange(endpoint, method, payload, timeout):
         )
     if not response["ok"]:
         error = response.get("error")
-        if not isinstance(error, dict):
+        if (
+            not isinstance(error, dict)
+            or not isinstance(error.get("code"), str)
+            or not error["code"]
+            or not isinstance(error.get("message"), str)
+            or not isinstance(error.get("application_code", ""), str)
+        ):
             raise ControlError(
-                "Malformed control error", code="validation", request_id=request_id
+                "Malformed control error",
+                code="validation",
+                request_id=request_id,
+                outcome_unknown=method not in READ_ONLY,
             )
         raise ControlError(
             str(error.get("message", "Control request failed")),
             code=str(error.get("code", "application")),
             application_code=error.get("application_code"),
+            outcome_unknown=method not in READ_ONLY
+            and (
+                error["code"]
+                not in (
+                    "authentication",
+                    "busy",
+                    "ownership",
+                    "unsupported",
+                    "validation",
+                    "request_id_conflict",
+                    "safety",
+                )
+                or error.get("application_code") in ("transport", "timeout")
+            )
+            and error.get("application_code") != "expired_before_execution"
+            and error.get("execution") != "not_started",
             request_id=request_id,
+        )
+    if method not in READ_ONLY and not isinstance(response.get("result"), dict):
+        raise ControlError(
+            "Missing control acknowledgement",
+            code="validation",
+            request_id=request_id,
+            outcome_unknown=True,
         )
     return response.get("result")
 
@@ -285,19 +324,17 @@ def _heartbeat(reference, stop, generation, interval):
                     or client._lease is None
                 ):
                     return
-                client._call("heartbeat")
-        except ControlError as error:
-            with client._lock:
-                # Preserve failures only for the currently active heartbeat.
-                # A voluntarily retired worker cannot poison a new lease.
-                if (
-                    not stop.is_set()
-                    and client._heartbeat_stop is stop
-                    and client._heartbeat_generation == generation
-                    and client._lease is not None
-                ):
-                    client._heartbeat_error = error
-            return
+                try:
+                    client._renew()
+                except ControlError as error:
+                    # Publish the failure before a waiting invocation gets the lock.
+                    if (
+                        client._heartbeat_generation == generation
+                        and client._heartbeat_stop is stop
+                        and not stop.is_set()
+                    ):
+                        client._heartbeat_error = error
+                    return
         finally:
             del client
 
@@ -324,12 +361,65 @@ class ControlClient:
         self.client_id = str(uuid.uuid4())
         self._lease = None
         self._lock = threading.RLock()
+        self._query = threading.local()
+        self.status_retries = 0
         self._heartbeat_stop = threading.Event()
         self._heartbeat_generation = 0
         self._heartbeat_error = None
         self._description = None
+        self._lease_duration = None
+        self._lease_deadline = None
 
-    def _call(self, method, *, request_id=None, **params):
+    def _renew(self):
+        # Called under the generation lock. Never reacquire a lost lease.
+        started = time.monotonic()
+        limit = self._lease_deadline
+        lease = self._lease
+        endpoint = self.endpoint
+        generation = self._heartbeat_generation
+        if limit is None:
+            self._call("heartbeat")
+            return
+        for attempt in range(2):
+            if (
+                generation != self._heartbeat_generation
+                or lease != self._lease
+                or self._heartbeat_stop.is_set()
+                or endpoint != self.endpoint
+            ):
+                raise ControlError("Heartbeat superseded", code="ownership")
+            try:
+                reply = self._call("heartbeat", _until=limit)
+            except ControlError as error:
+                if (
+                    attempt
+                    or error.code != "transport"
+                    or not isinstance(error.__cause__, OSError)
+                    or time.monotonic() >= limit
+                ):
+                    raise
+                continue
+            if (
+                time.monotonic() >= limit
+                or generation != self._heartbeat_generation
+                or self._heartbeat_stop.is_set()
+                or lease != self._lease
+                or not isinstance(reply, dict)
+                or reply.get("lease", self._lease) != self._lease
+                or reply.get("renewed") is False
+                or reply.get("alive") is False
+                or not {
+                    "kohdalab-shutter": reply.get("alive") is True,
+                    "kohdalab-slm": reply.get("renewed") is True,
+                    "kohdalab-anneal": reply.get("lease_timeout_seconds")
+                    == self._lease_duration,
+                }.get(self.endpoint.application, False)
+            ):
+                raise ControlError("Unconfirmed heartbeat", code="ownership")
+            self._lease_deadline = started + self._lease_duration
+            return
+
+    def _call(self, method, *, request_id=None, _until=None, **params):
         if any(
             key in params
             for key in (
@@ -353,13 +443,98 @@ class ControlClient:
                 if request_id is not None
                 else str(uuid.uuid4())
             )
-        with self._lock:
+        deadline = time.monotonic() + self.timeout
+        if _until is not None:
+            deadline = min(deadline, _until)
+        job_id = params.get("job_id")
+        if not self._lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise ControlError(
+                "Client lock timed out",
+                code="timeout",
+                request_id=request_id,
+                job_id=job_id,
+            )
+        try:
+            if method not in READ_ONLY and method not in (
+                "stop",
+                "release",
+                "heartbeat",
+            ):
+                if self._heartbeat_error:
+                    raise self._heartbeat_error
+                if (
+                    self._lease is not None
+                    and self._lease_deadline is not None
+                    and time.monotonic() >= self._lease_deadline
+                ):
+                    raise ControlError("Local lease deadline expired", code="ownership")
+            endpoint = self.endpoint
             payload = dict(params, client_id=self.client_id)
             if self._lease is not None:
                 payload["lease"] = self._lease
             if request_id is not None:
                 payload["request_id"] = request_id
-            return _exchange(self.endpoint, method, payload, self.timeout)
+            if (
+                endpoint.application == "kohdalab-anneal"
+                and method not in READ_ONLY
+                and method != "stop"
+            ):
+                payload["dispatch_before_ms"] = int(
+                    (time.time() + deadline - time.monotonic()) * 1000
+                )
+            retry = method in ("status", "result", "operation") and bool(
+                endpoint.instance_id
+            )
+            for attempt in range(2):
+                if attempt and endpoint.path is not None:
+                    try:
+                        same = load_endpoint(endpoint.path) == endpoint
+                    except (OSError, ControlError):
+                        same = False
+                    if not same:
+                        raise ControlError(
+                            "GUI instance changed", code="ownership", job_id=job_id
+                        )
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ControlError(
+                        "Control deadline expired",
+                        code="timeout",
+                        request_id=request_id,
+                        job_id=job_id,
+                    )
+                try:
+                    value = _exchange(endpoint, method, payload, left)
+                except ControlError as error:
+                    if (
+                        not retry
+                        or attempt
+                        or error.code not in ("transport", "timeout")
+                        or self.endpoint != endpoint
+                    ):
+                        error.job_id = job_id
+                        raise
+                    if method == "status":
+                        self.status_retries += 1
+                    continue
+                if time.monotonic() >= deadline or self.endpoint != endpoint:
+                    raise ControlError(
+                        "Late or stale control response",
+                        code="timeout",
+                        request_id=request_id,
+                        job_id=job_id,
+                        outcome_unknown=method not in READ_ONLY,
+                    )
+                if method in ("status", "result", "operation") and (
+                    not isinstance(value, dict)
+                    or (method == "result" and value.get("job_id", job_id) != job_id)
+                ):
+                    raise ControlError(
+                        "Invalid control receipt", code="validation", job_id=job_id
+                    )
+                return value
+        finally:
+            self._lock.release()
 
     def describe(self):
         result = self._call("describe")
@@ -385,6 +560,7 @@ class ControlClient:
         with self._lock:
             if self._heartbeat_error:
                 raise self._heartbeat_error
+            started = time.monotonic()
             result = self._call("acquire", **policy)
             lease = result.get("lease")
             if not isinstance(lease, str) or not lease:
@@ -395,6 +571,16 @@ class ControlClient:
             # Keep an accepted lease available for explicit cleanup even if
             # the peer returns an invalid heartbeat interval.
             self._lease = lease
+            duration = result.get("lease_timeout_seconds", result.get("expires_in"))
+            self._lease_duration = self._lease_deadline = None
+            if (
+                self.endpoint.application
+                in ("kohdalab-slm", "kohdalab-shutter", "kohdalab-anneal")
+                and type(duration) in (int, float)
+                and 0 < duration <= 10
+            ):
+                self._lease_duration = duration
+                self._lease_deadline = started + duration
             interval = result.get("heartbeat_seconds", 1.0)
             if (
                 isinstance(interval, bool)
@@ -417,9 +603,13 @@ class ControlClient:
             return result
 
     def invoke(self, method, *, request_id=None, **params):
-        if self._heartbeat_error:
-            raise self._heartbeat_error
         name = method.removeprefix("control.")
+        if (
+            self._heartbeat_error
+            and name not in READ_ONLY
+            and name not in ("stop", "release")
+        ):
+            raise self._heartbeat_error
         description = self._description or self.describe()
         if "control." + name not in description["methods"]:
             raise ControlError(
@@ -429,16 +619,59 @@ class ControlClient:
             self.acquire()
         return self._call(name, request_id=request_id, **params)
 
+    def operation(self, request_id):
+        """Inspect admission in the same GUI without replaying a mutation.
+
+        An acknowledgement is not job completion. Query the returned job_id
+        separately. Missing metadata never authorizes a new operation.
+        """
+        record = self._call("operation", operation_id=str(request_id))
+        if (
+            record.get("operation_id") != str(request_id)
+            or record.get("instance_id") != self.endpoint.instance_id
+            or record.get("state") not in ("acknowledged", "unconfirmed")
+        ):
+            raise ControlError(
+                "Invalid operation record",
+                code="validation",
+                request_id=str(request_id),
+                outcome_unknown=True,
+            )
+        return record
+
     def result(self, job_id):
-        return self._call("result", job_id=str(job_id))
+        return self._call(
+            "result", job_id=str(job_id), _until=getattr(self._query, "deadline", None)
+        )
+
+    def _result_until(self, job_id, deadline):
+        previous = getattr(self._query, "deadline", None)
+        self._query.deadline = deadline
+        try:
+            return self.result(job_id)
+        finally:
+            self._query.deadline = previous
 
     def wait(self, job_id, *, timeout=60.0, poll_interval=0.05):
         timeout = _positive(timeout, "timeout")
         poll_interval = _positive(poll_interval, "poll_interval")
         deadline = time.monotonic() + timeout
         visited = set()
+        endpoint = self.endpoint
         while True:
-            receipt = self.result(job_id)
+            if self.endpoint != endpoint:
+                raise ControlError(
+                    "GUI instance changed",
+                    code="ownership",
+                    job_id=str(job_id),
+                    outcome_unknown=True,
+                )
+            try:
+                receipt = self._result_until(job_id, deadline)
+            except ControlError as error:
+                error.job_id = str(job_id)
+                error.outcome_unknown = True
+                raise
             linked = receipt.get("linked_job_id")
             if linked and linked != job_id:
                 if linked in visited or len(visited) >= 32:
@@ -452,6 +685,7 @@ class ControlClient:
                         "Application job failed; inspect receipt.native for details",
                         code="application",
                         request_id=str(job_id),
+                        job_id=str(job_id),
                     )
                 return receipt
             if time.monotonic() >= deadline:
@@ -459,6 +693,7 @@ class ControlClient:
                     "Job wait timed out; job may still run. Use explicit stop/status.",
                     code="timeout",
                     request_id=str(job_id),
+                    job_id=str(job_id),
                     outcome_unknown=True,
                 )
             time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))

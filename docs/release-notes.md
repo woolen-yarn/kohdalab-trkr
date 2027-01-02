@@ -1,10 +1,10 @@
-# KohdaLab TRKR 1.0.8
+# KohdaLab TRKR 1.0.9
 
-## Changes / 変更点
+- Reject conflicting reuse of job IDs across clients, commands and target positions. / 依頼元・操作・目標位置が異なるジョブ ID の使い回しを拒否します。
+- The GUI records operation IDs before dispatch and rejects duplicates across restarts when the history directory is retained. Use client.operation(request_id) from the same client and GUI session to look up a job. An acknowledgment does not establish completion. / GUI は操作前に要求 ID を保存します。履歴を保持すれば再起動後も重複実行を防げます。同じクライアントと GUI セッションでジョブを照会できます。受付だけでは完了を確認できません。
+- Keep the history directory private. Records persist until removed. Do not reissue an uncertain operation. / 履歴は削除するまで残るため、保存先のアクセスを制限してください。結果が不明な操作は再送しないでください。
 
-- Replace the fixed TC × 4 button with Settle. It fills the editable post-move wait from the selected lock-in’s reported output filter slope and time constant. / 固定の TC × 4 を Settle に変更しました。選択したロックインから取得した出力フィルタの勾配と時定数を使い、移動後の Wait 欄に待ち時間を入力します。
-- For the SR7265, the recommendation allows a full FIR averaging window across all stages. Other models use a 1% residual estimate for cascaded low-pass stages. / SR7265 は FIR フィルタ全段の平均化窓を考慮します。他の機種では低域フィルタを直列モデルとし、ステップ応答の残差が1%になる時間を目安にします。
-- Update serde_json to address two RustSec advisories. / RustSecの勧告2件に対応するため、serde_jsonを更新しました。
+Software and simulated checks only. End-to-end hardware operation was not verified for this release. / 今回はソフトウェアと模擬環境で検証しました。実機を使った一連の動作は未確認です。
 
 ## Validation / 検証
 
